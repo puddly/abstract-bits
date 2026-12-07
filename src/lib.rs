@@ -8,10 +8,6 @@ use alloc::vec::Vec;
 pub use abstract_bits_derive::abstract_bits;
 pub use arbitrary_int::traits::Integer;
 pub use arbitrary_int::*;
-pub use bitvec;
-use bitvec::order::Lsb0;
-use bitvec::slice::BitSlice;
-use bitvec::vec::BitVec;
 
 mod error;
 pub use error::{FromBytesError, ReadErrorCause, ToBytesError};
@@ -31,20 +27,19 @@ pub trait AbstractBits {
     /// Serialize to an exactly-sized bit buffer. Lossless for every type,
     /// including those whose length is not a multiple of 8 bits. Use
     /// [`to_abstract_bytes`](AbstractBits::to_abstract_bytes) for byte output.
-    fn to_abstract_bits(&self) -> Result<BitVec<u8, Lsb0>, ToBytesError> {
+    fn to_abstract_bits(&self) -> Result<Bits, ToBytesError> {
         let needed_bytes = Self::MAX_BITS.div_ceil(8);
-        let mut buffer = alloc::vec![0u8; needed_bytes];
-        let mut writer = BitWriter::from(buffer.as_mut_slice());
+        let mut bytes = alloc::vec![0u8; needed_bytes];
+        let mut writer = BitWriter::from(bytes.as_mut_slice());
         self.write_abstract_bits(&mut writer)?;
-        let bits = writer.bits_written();
-        let mut buffer = BitVec::<u8, Lsb0>::from_vec(buffer);
-        buffer.truncate(bits);
-        Ok(buffer)
+        let len = writer.bits_written();
+        bytes.truncate(len.div_ceil(8));
+        Ok(Bits { bytes, len })
     }
 
     /// Deserialize from a bit buffer as produced by
     /// [`to_abstract_bits`](AbstractBits::to_abstract_bits).
-    fn from_abstract_bits(bits: &BitSlice<u8, Lsb0>) -> Result<Self, FromBytesError>
+    fn from_abstract_bits(bits: &Bits) -> Result<Self, FromBytesError>
     where
         Self: Sized,
     {
@@ -62,7 +57,8 @@ pub trait AbstractBits {
     where
         Self: Sized,
     {
-        Self::from_abstract_bits(BitSlice::from_slice(bytes))
+        let mut reader = BitReader::from(bytes);
+        Self::read_abstract_bits(&mut reader)
     }
 }
 
@@ -207,9 +203,68 @@ impl<const N: usize, T: AbstractBits + Sized> AbstractBits for [T; N] {
     }
 }
 
+/// An exactly-sized bit buffer in LSB form. The bits of the last byte past `len` are
+/// zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bits {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl Bits {
+    /// The number of bits.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The bits, zero-padded up to a whole byte.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The bits, zero-padded up to a whole byte.
+    pub fn into_vec(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// Read `n_bits` (at most 64) starting at bit `pos`, least significant first. A field
+/// spans up to 9 bytes, so it is gathered a byte at a time.
+fn get_bits(buf: &[u8], pos: usize, n_bits: usize) -> u64 {
+    let mut value = 0u64;
+    let mut done = 0;
+    while done < n_bits {
+        let bit = pos + done;
+        let take = (8 - bit % 8).min(n_bits - done);
+        let chunk = (buf[bit / 8] >> (bit % 8)) & (0xFF >> (8 - take));
+        value |= u64::from(chunk) << done;
+        done += take;
+    }
+    value
+}
+
+/// Overwrite `n_bits` (at most 64) starting at bit `pos` with the low bits of `value`.
+fn set_bits(buf: &mut [u8], pos: usize, n_bits: usize, value: u64) {
+    let mut done = 0;
+    while done < n_bits {
+        let bit = pos + done;
+        let take = (8 - bit % 8).min(n_bits - done);
+        let mask = (0xFF >> (8 - take)) << (bit % 8);
+        let chunk = ((value >> done) as u8) << (bit % 8);
+        buf[bit / 8] = (buf[bit / 8] & !mask) | (chunk & mask);
+        done += take;
+    }
+}
+
 pub struct BitReader<'a> {
     pos: usize,
-    buf: &'a BitSlice<u8, Lsb0>,
+    buf: &'a [u8],
+    /// The readable length of `buf`, in bits.
+    len: usize,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -225,18 +280,15 @@ pub struct UnexpectedEndOfBits {
 macro_rules! read_primitive {
     ($name:ident, $ty:ty) => {
         fn $name(&mut self, n_bits: usize) -> Result<$ty, UnexpectedEndOfBits> {
-            let mut res = <$ty>::default().to_le_bytes();
-            let res_bits = BitSlice::<_, Lsb0>::from_slice_mut(&mut res);
-            if self.buf.len() < self.pos + n_bits {
+            if self.len < self.pos + n_bits {
                 Err(UnexpectedEndOfBits {
                     n_bits,
-                    bits_needed: self.pos + n_bits - self.buf.len(),
+                    bits_needed: self.pos + n_bits - self.len,
                 })
             } else {
-                res_bits[0..n_bits]
-                    .copy_from_bitslice(&self.buf[self.pos..self.pos + n_bits]);
+                let value = get_bits(self.buf, self.pos, n_bits);
                 self.pos += n_bits;
-                Ok(<$ty>::from_le_bytes(res))
+                Ok(value as $ty)
             }
         }
     };
@@ -251,10 +303,10 @@ impl BitReader<'_> {
         self.pos.div_ceil(8)
     }
     pub fn skip(&mut self, n_bits: usize) -> Result<(), UnexpectedEndOfBits> {
-        if self.pos + n_bits > self.buf.len() {
+        if self.pos + n_bits > self.len {
             Err(UnexpectedEndOfBits {
                 n_bits,
-                bits_needed: (self.pos + n_bits + 1) - self.buf.len(),
+                bits_needed: (self.pos + n_bits + 1) - self.len,
             })
         } else {
             self.pos += n_bits;
@@ -262,14 +314,15 @@ impl BitReader<'_> {
         }
     }
     fn read_bit(&mut self) -> Result<bool, UnexpectedEndOfBits> {
-        let Some(res) = self.buf.get(self.pos) else {
+        if self.pos >= self.len {
             return Err(UnexpectedEndOfBits {
                 n_bits: 1,
                 bits_needed: 1,
             });
-        };
+        }
+        let bit = get_bits(self.buf, self.pos, 1) == 1;
         self.pos += 1;
-        Ok(*res)
+        Ok(bit)
     }
 
     read_primitive! {read_u8, u8}
@@ -284,7 +337,7 @@ impl BitReader<'_> {
 
 impl BitReader<'_> {
     pub fn remaining_bits(&self) -> usize {
-        self.buf.len() - self.pos
+        self.len - self.pos
     }
 }
 
@@ -292,27 +345,32 @@ impl<'a> From<&'a [u8]> for BitReader<'a> {
     fn from(bytes: &'a [u8]) -> Self {
         Self {
             pos: 0,
-            buf: BitSlice::from_slice(bytes),
+            buf: bytes,
+            len: bytes.len() * 8,
         }
     }
 }
 
-impl<'a> From<&'a BitSlice<u8, Lsb0>> for BitReader<'a> {
-    fn from(buf: &'a BitSlice<u8, Lsb0>) -> Self {
-        Self { pos: 0, buf }
+impl<'a> From<&'a Bits> for BitReader<'a> {
+    fn from(bits: &'a Bits) -> Self {
+        Self {
+            pos: 0,
+            buf: &bits.bytes,
+            len: bits.len,
+        }
     }
 }
 
 pub struct BitWriter<'a> {
     pos: usize,
-    buf: &'a mut BitSlice<u8, Lsb0>,
+    buf: &'a mut [u8],
 }
 
 impl core::fmt::Debug for BitWriter<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("BitWriter\n")?;
         f.write_fmt(format_args!("\tpos: {}\n", self.pos))?;
-        f.write_fmt(format_args!("\tbuf: BitSlice of {} bits\n", self.buf.len()))
+        f.write_fmt(format_args!("\tbuf: {} bits\n", self.buf.len() * 8))
     }
 }
 
@@ -329,15 +387,13 @@ pub struct BufferTooSmall {
 macro_rules! write_primitive {
     ($name:ident, $ty:ty) => {
         fn $name(&mut self, n_bits: usize, val: $ty) -> Result<(), BufferTooSmall> {
-            let val = val.to_le_bytes();
-            let val = BitSlice::<_, Lsb0>::from_slice(&val);
-            if self.pos + n_bits > self.buf.len() {
+            if self.pos + n_bits > self.len() {
                 Err(BufferTooSmall {
                     n_bits,
-                    bits_needed: (self.pos + n_bits) - self.buf.len(),
+                    bits_needed: (self.pos + n_bits) - self.len(),
                 })
             } else {
-                self.buf[self.pos..self.pos + n_bits].copy_from_bitslice(&val[..n_bits]);
+                set_bits(self.buf, self.pos, n_bits, val as u64);
                 self.pos += n_bits;
                 Ok(())
             }
@@ -346,6 +402,10 @@ macro_rules! write_primitive {
 }
 
 impl BitWriter<'_> {
+    /// The length of the buffer, in bits.
+    fn len(&self) -> usize {
+        self.buf.len() * 8
+    }
     pub fn bits_written(&self) -> usize {
         self.pos
     }
@@ -354,10 +414,10 @@ impl BitWriter<'_> {
         self.pos.div_ceil(8)
     }
     pub fn skip(&mut self, n_bits: usize) -> Result<(), BufferTooSmall> {
-        if self.pos + n_bits > self.buf.len() {
+        if self.pos + n_bits > self.len() {
             Err(BufferTooSmall {
                 n_bits,
-                bits_needed: (self.pos + n_bits + 1) - self.buf.len(),
+                bits_needed: (self.pos + n_bits + 1) - self.len(),
             })
         } else {
             self.pos += n_bits;
@@ -365,13 +425,13 @@ impl BitWriter<'_> {
         }
     }
     fn write_bit(&mut self, bit: bool) -> Result<(), BufferTooSmall> {
-        if self.pos >= self.buf.len() {
+        if self.pos >= self.len() {
             Err(BufferTooSmall {
                 n_bits: 1,
                 bits_needed: 1,
             })
         } else {
-            self.buf.set(self.pos, bit);
+            set_bits(self.buf, self.pos, 1, u64::from(bit));
             self.pos += 1;
             Ok(())
         }
@@ -389,9 +449,6 @@ impl BitWriter<'_> {
 
 impl<'a> From<&'a mut [u8]> for BitWriter<'a> {
     fn from(buf: &'a mut [u8]) -> Self {
-        Self {
-            pos: 0,
-            buf: BitSlice::from_slice_mut(buf),
-        }
+        Self { pos: 0, buf }
     }
 }
